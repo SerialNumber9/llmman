@@ -2,10 +2,14 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react-
 import { Platform } from "react-native";
 
 import { ChatScreen } from "../ChatScreen";
-import { pickImages } from "@/lib/attachments";
+import { pickImages, prepareImage } from "@/lib/attachments";
 import { clearDraft, getDraft, setDraft } from "@/lib/drafts";
+import { readTextFiles } from "@/lib/fileAttach";
 import { idleDictation } from "@/test/dictation";
 import type { Dictation } from "@/lib/voice/useDictation";
+
+const mockAlert = jest.fn();
+jest.mock("@/lib/alert", () => ({ alert: (...a: unknown[]) => mockAlert(...a) }));
 
 jest.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
@@ -58,6 +62,7 @@ jest.mock("@/lib/ServersContext", () => ({
 }));
 
 let mockMediaKinds: string[] = [];
+let mockAcceptsImages = true;
 jest.mock("@/lib/ModelsContext", () => ({
   useModels: () => ({
     local: [],
@@ -67,7 +72,7 @@ jest.mock("@/lib/ModelsContext", () => ({
     loadedAt: 0,
     selected: "llama3",
     mediaKinds: () => mockMediaKinds,
-    acceptsImages: () => true,
+    acceptsImages: () => mockAcceptsImages,
     isLoaded: () => true,
     markLoaded: jest.fn(),
     displayName: (ref: string) => ref,
@@ -101,6 +106,7 @@ beforeEach(() => {
   mockFocused = true;
   mockTaskCount = 0;
   mockMediaKinds = [];
+  mockAcceptsImages = true;
   mockName = "";
   mockConv = { id: "a", server: mockServer.url, model: "llama3", messages: [] };
 });
@@ -244,6 +250,158 @@ describe("Enter on the web", () => {
     await fireEvent.changeText(field(), "hello");
     expect(await enter({ shiftKey: true })).not.toHaveBeenCalled();
     expect(mockSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("pasting and dropping images on the web", () => {
+  const g = globalThis as { document?: unknown; window?: unknown };
+  const was = { os: Platform.OS, document: g.document, window: g.window };
+  let docListeners: Record<string, (e: unknown) => void>;
+  let winListeners: Record<string, (e: unknown) => void>;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  beforeEach(() => {
+    docListeners = {};
+    winListeners = {};
+    Platform.OS = "web";
+    g.document = {
+      addEventListener: jest.fn((type: string, fn: (e: unknown) => void) => {
+        docListeners[type] = fn;
+      }),
+      removeEventListener: jest.fn(),
+    };
+    g.window = {
+      addEventListener: jest.fn((type: string, fn: (e: unknown) => void) => {
+        winListeners[type] = fn;
+      }),
+      removeEventListener: jest.fn(),
+    };
+    URL.createObjectURL = jest.fn(() => "blob:test");
+    URL.revokeObjectURL = jest.fn();
+    jest.mocked(prepareImage).mockResolvedValue("data:image/png;base64,YQ==");
+    jest.mocked(readTextFiles).mockResolvedValue({
+      files: [{ name: "notes.txt", text: "hi", bytes: 2, truncated: false }],
+      problems: [],
+    });
+  });
+
+  afterEach(async () => {
+    await cleanup();
+    Platform.OS = was.os;
+    g.document = was.document;
+    g.window = was.window;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  });
+
+  const makeFile = (name: string, type: string, text = "") => ({
+    name,
+    type,
+    size: text.length,
+    text: async () => text,
+  });
+
+  it("alerts when an image is pasted or dropped on a text-only model", async () => {
+    mockAcceptsImages = false;
+    await render(<ChatScreen id="a" />);
+
+    const pastePrevent = jest.fn();
+    await act(async () => {
+      docListeners.paste?.({
+        clipboardData: { files: [makeFile("pic.png", "image/png")], types: ["Files"], getData: () => "" },
+        preventDefault: pastePrevent,
+      });
+    });
+    expect(mockAlert).toHaveBeenCalledWith(
+      "This model does not take images.",
+      "Pick another model to attach images.",
+    );
+    expect(pastePrevent).toHaveBeenCalled();
+    expect(prepareImage).not.toHaveBeenCalled();
+
+    mockAlert.mockClear();
+    const dropPrevent = jest.fn();
+    await act(async () => {
+      winListeners.drop?.({
+        dataTransfer: { files: [makeFile("pic.png", "image/png")] },
+        preventDefault: dropPrevent,
+      });
+    });
+    expect(mockAlert).toHaveBeenCalledWith(
+      "This model does not take images.",
+      "Pick another model to attach images.",
+    );
+    expect(dropPrevent).toHaveBeenCalled();
+  });
+
+  it("attaches an image when the model takes images", async () => {
+    mockAcceptsImages = true;
+    await render(<ChatScreen id="a" />);
+
+    const preventDefault = jest.fn();
+    await act(async () => {
+      docListeners.paste?.({
+        clipboardData: { files: [makeFile("pic.png", "image/png")], types: ["Files"], getData: () => "" },
+        preventDefault,
+      });
+    });
+    expect(mockAlert).not.toHaveBeenCalled();
+    expect(preventDefault).toHaveBeenCalled();
+    expect(prepareImage).toHaveBeenCalledWith("blob:test", "image/png");
+  });
+
+  it("stays quiet and lets text paste when the clipboard has both text/plain and an image", async () => {
+    mockAcceptsImages = false;
+    await render(<ChatScreen id="a" />);
+
+    const preventDefault = jest.fn();
+    await act(async () => {
+      docListeners.paste?.({
+        clipboardData: {
+          files: [makeFile("cells.png", "image/png")],
+          types: ["text/plain", "Files"],
+          getData: (t: string) => (t === "text/plain" ? "A1\tB1" : ""),
+        },
+        preventDefault,
+      });
+    });
+    expect(mockAlert).not.toHaveBeenCalled();
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
+
+  it("still attaches text files dropped together with an image on a text-only model", async () => {
+    mockAcceptsImages = false;
+    await render(<ChatScreen id="a" />);
+
+    await act(async () => {
+      winListeners.drop?.({
+        dataTransfer: {
+          files: [makeFile("pic.png", "image/png"), makeFile("notes.txt", "text/plain", "hi")],
+        },
+        preventDefault: jest.fn(),
+      });
+    });
+    expect(mockAlert).toHaveBeenCalledWith(
+      "This model does not take images.",
+      "Pick another model to attach images.",
+    );
+    expect(readTextFiles).toHaveBeenCalledTimes(1);
+    expect(prepareImage).not.toHaveBeenCalled();
+  });
+
+  it("does not alert about images when no model is chosen", async () => {
+    mockConv.model = "";
+    mockAcceptsImages = false;
+    await render(<ChatScreen id="a" />);
+
+    await act(async () => {
+      winListeners.drop?.({
+        dataTransfer: { files: [makeFile("pic.png", "image/png")] },
+        preventDefault: jest.fn(),
+      });
+    });
+    expect(mockAlert).not.toHaveBeenCalled();
   });
 });
 

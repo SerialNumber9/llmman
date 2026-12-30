@@ -65,6 +65,16 @@ const MEDIA_GREETING: Record<MediaKind, string> = {
   audio: "What should it sound like?",
 };
 
+function clipboardHasPlainText(data: DataTransfer | null | undefined): boolean {
+  if (!data) return false;
+  if (typeof data.getData === "function") {
+    const text = data.getData("text/plain");
+    if (text) return true;
+    if (text === "") return false;
+  }
+  return !!data.types && Array.from(data.types).includes("text/plain");
+}
+
 export function ChatScreen({
   id,
   initialDraft,
@@ -256,11 +266,14 @@ export function ChatScreen({
   // The web also takes a pasted or dropped image or text file, as long as this chat is on screen.
   useEffect(() => {
     if (Platform.OS !== "web" || !focused || generating) return;
-    const take = (list: FileList | null | undefined) => {
+    const take = (list: FileList | null | undefined, { allowPlainText = false } = {}) => {
       const all = [...(list ?? [])];
-      const pictures = canAttach ? all.filter((f) => f.type.startsWith("image/")) : [];
+      const images = all.filter((f) => f.type.startsWith("image/"));
+      const pictures = canAttach ? images : [];
       const others = all.filter((f) => !f.type.startsWith("image/"));
-      if (!pictures.length && !others.length) return false;
+      const refusedImages = !!model && !canAttach && images.length > 0 && !allowPlainText;
+      if (!pictures.length && !others.length && !refusedImages) return false;
+      if (refusedImages) alert("This model does not take images.", "Pick another model to attach images.");
       if (pictures.length)
         void addImages(() =>
           Promise.all(
@@ -285,7 +298,9 @@ export function ChatScreen({
     };
     const onPaste = (e: ClipboardEvent) => {
       // Pasted text stays text; only files are taken.
-      if (e.clipboardData?.files.length && take(e.clipboardData.files)) e.preventDefault();
+      const data = e.clipboardData;
+      const allowPlainText = clipboardHasPlainText(data);
+      if (data?.files.length && take(data.files, { allowPlainText })) e.preventDefault();
     };
     const onDragOver = (e: DragEvent) => e.preventDefault();
     const onDrop = (e: DragEvent) => {
@@ -302,7 +317,7 @@ export function ChatScreen({
     };
     // The handlers read the lists as they are when a file arrives.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focused, canAttach, generating, files]);
+  }, [focused, model, canAttach, generating, files]);
 
   // On the web, Enter sends (Shift+Enter is a newline), or Cmd/Ctrl+Enter
   // does when Settings says so, as in the web UI.
